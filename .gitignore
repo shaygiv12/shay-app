@@ -1,0 +1,17 @@
+# Large local Office install images (never upload - GitHub blocks >100MB)
+OFFICE_2019/
+Office/
+*.img
+*.iso
+
+# Local backups and build temp
+_backup_*/
+*_TEMP.exe
+SHAY_APP_TEMP.exe
+
+# OS junk
+Thumbs.db
+desktop.ini
+
+# Activation notes - not for public repo
+ACTIVATORS/
