@@ -617,6 +617,7 @@ namespace ShayApp
         private Button btnSelectAll;
         private Button btnDeselectAll;
         private Button btnUpdate;
+        private Button btnDisableUac;
         private Button btnOpenOffice;
         private Button btnCleanTemp;
         private Button btnRefresh;
@@ -1061,10 +1062,16 @@ namespace ShayApp
             btnUpdate.FlatAppearance.BorderColor = Color.FromArgb(167, 243, 208);
             btnUpdate.Click += (s, e) => Task.Run(() => CheckForUpdates(true));
 
+            btnDisableUac = CreateSecondaryButton("🛡️ בקרת UAC ל-0", 135);
+            btnDisableUac.BackColor = Color.FromArgb(254, 243, 199);
+            btnDisableUac.ForeColor = Color.FromArgb(180, 83, 9);
+            btnDisableUac.FlatAppearance.BorderColor = Color.FromArgb(253, 230, 138);
+            btnDisableUac.Click += (s, e) => SetUacToZero();
+
             actionBar.Resize += (s, e) => {
                 int curX = actionBar.ClientSize.Width - 12;
 
-                Button[] btns = new Button[] { btnSelectAll, btnDeselectAll, btnOpenOffice, btnCleanTemp, btnRefresh, btnToggleLog, btnUpdate };
+                Button[] btns = new Button[] { btnSelectAll, btnDeselectAll, btnDisableUac, btnOpenOffice, btnCleanTemp, btnRefresh, btnToggleLog, btnUpdate };
                 foreach (var b in btns)
                 {
                     curX -= b.Width;
@@ -1075,6 +1082,7 @@ namespace ShayApp
 
             actionBar.Controls.Add(btnSelectAll);
             actionBar.Controls.Add(btnDeselectAll);
+            actionBar.Controls.Add(btnDisableUac);
             actionBar.Controls.Add(btnOpenOffice);
             actionBar.Controls.Add(btnCleanTemp);
             actionBar.Controls.Add(btnRefresh);
@@ -1219,6 +1227,39 @@ namespace ShayApp
             };
 
             LogMessage("מערכת SHAY APP הופעלה בהצלחה.");
+        }
+
+        private void SetUacToZero()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", true))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("ConsentPromptBehaviorAdmin", 0, RegistryValueKind.DWord);
+                        key.SetValue("PromptOnSecureDesktop", 0, RegistryValueKind.DWord);
+                    }
+                }
+
+                LogMessage("🛡️ רמת בקרת חשבון משתמש (UAC) הוגדרה בהצלחה ל-0 (ללא התראות / Never Notify).");
+
+                DialogResult res = MessageBox.Show(
+                    "בקרת חשבון משתמש (UAC) הוגדרה בהצלחה לרמה 0 (אל תודיע לעולם - Never Notify)!\n\nהאם ברצונך לפתוח את חלון הגדרות בקרת המשתמש כדי לראות את השינוי?",
+                    "הגדרת UAC הושלמה",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+
+                if (res == DialogResult.Yes)
+                {
+                    try { Process.Start("UserAccountControlSettings.exe"); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("שגיאה בעת עדכון הגדרת UAC: " + ex.Message + "\n\nודא שהתוכנה מופעלת כמנהל מערכת (Run as administrator).", "שגיאה", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                LogMessage("❌ שגיאה בהגדרת UAC: " + ex.Message);
+            }
         }
 
         private void LoadSignatureImage()
