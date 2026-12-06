@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("SHAY APP")]
 [assembly: AssemblyCompany("Shay Givoni")]
 [assembly: AssemblyCopyright("© Shay Givoni")]
-[assembly: AssemblyVersion("2.0.1.0")]
-[assembly: AssemblyFileVersion("2.0.1.0")]
+[assembly: AssemblyVersion("2.0.2.0")]
+[assembly: AssemblyFileVersion("2.0.2.0")]
 
 namespace ShayApp
 {
@@ -2132,6 +2132,8 @@ namespace ShayApp
                 psi.UseShellExecute = true;
                 psi.WindowStyle = ProcessWindowStyle.Normal;
 
+                string scenarioBefore = GetC2RInstallScenarioId();
+
                 using (Process proc = Process.Start(psi))
                 {
                     if (proc == null)
@@ -2140,33 +2142,31 @@ namespace ShayApp
                         StatusError(item, "❌ שגיאה בהפעלה");
                         return false;
                     }
-
-                    LogMessage("התקנת Office פועלת כעת (ממתין לסיום מלא, עד 40 דקות)...");
-
-                    DateTime startTime = DateTime.Now;
-                    int maxSeconds = 2400;
-                    Thread.Sleep(5000);
-
-                    while ((DateTime.Now - startTime).TotalSeconds < maxSeconds)
-                    {
-                        if (proc.HasExited)
-                        {
-                            // Setup.exe has closed; wait until the Office installer engine is idle too
-                            Process[] oinstall = Process.GetProcessesByName("OInstall");
-                            Process[] integrator = Process.GetProcessesByName("integrator");
-                            if (oinstall.Length == 0 && integrator.Length == 0) break;
-                        }
-                        Thread.Sleep(3000);
-                    }
                 }
 
-                if (CheckOfficeInstalled())
+                // Setup.exe is only a launcher: it hands the work to Office's Click-to-Run engine and exits
+                // within seconds. The real progress is in the registry (ClickToRun\Scenario\INSTALL), so we
+                // follow that, and never unmount the image while Office is still installing from it.
+                LogMessage("התקנת Office פועלת כעת. ממתין לסיום מלא (עד 60 דקות) - אל תסגור את חלון ההתקנה של Office.");
+                OfficeWaitResult result = WaitForOfficeInstall(item, scenarioBefore, 3600);
+
+                if (result == OfficeWaitResult.Completed || (result != OfficeWaitResult.StillRunning && CheckOfficeInstalled()))
                 {
                     return FinishSuccess(item, "✅ הותקן בהצלחה");
                 }
 
-                StatusWarn(item, "⚠️ הסתיים - נא לוודא");
-                LogMessage(string.Format("תהליך ההתקנה של {0} הסתיים, אך Word לא זוהה. בדוק ידנית.", item.Name));
+                if (result == OfficeWaitResult.StillRunning)
+                {
+                    keepImageMounted = true;
+                    StatusWarn(item, "⏳ Office עדיין מתקין");
+                    LogMessage("ההתקנה של Office עדיין רצה אחרי 60 דקות. הדיסק נשאר טעון כדי לא לקטוע אותה - תן לה להסתיים.");
+                    return false;
+                }
+
+                StatusError(item, "❌ ההתקנה נכשלה");
+                LogMessage(result == OfficeWaitResult.Failed
+                    ? "❌ מנוע ההתקנה של Office דיווח על כישלון. ייתכן שגרסת Office אחרת מותקנת במחשב או שחסר מקום בדיסק."
+                    : "❌ ההתקנה של Office לא התחילה (לא זוהתה פעילות של מנוע ההתקנה).");
                 return false;
             }
             catch (Exception ex)
@@ -2177,14 +2177,122 @@ namespace ShayApp
             }
             finally
             {
-                LogMessage(string.Format("פורק את תמונת הדיסק (Dismount) עבור {0}...", Path.GetFileName(imagePath)));
-                DismountDiskImage(imagePath);
-                if (staged)
+                if (!keepImageMounted)
                 {
-                    Thread.Sleep(1500);
-                    try { File.Delete(imagePath); LogMessage("🧹 העותק הזמני של קובץ ה-Office נמחק מתיקיית TEMP."); } catch { }
+                    LogMessage(string.Format("פורק את תמונת הדיסק (Dismount) עבור {0}...", Path.GetFileName(imagePath)));
+                    DismountDiskImage(imagePath);
+                    if (staged)
+                    {
+                        Thread.Sleep(1500);
+                        try { File.Delete(imagePath); LogMessage("🧹 העותק הזמני של קובץ ה-Office נמחק מתיקיית TEMP."); } catch { }
+                    }
+                }
+                keepImageMounted = false;
+            }
+        }
+
+        // ===================== Office Click-to-Run status =====================
+        private enum OfficeWaitResult { Completed, Failed, NeverStarted, StillRunning }
+        private bool keepImageMounted;
+        private const string C2RScenarioKey = @"SOFTWARE\Microsoft\Office\ClickToRun\Scenario\INSTALL";
+
+        private string GetC2RInstallScenarioId()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(C2RScenarioKey))
+                {
+                    return k == null ? null : k.GetValue("ScenarioInstanceID") as string;
                 }
             }
+            catch { return null; }
+        }
+
+        // Returns TASKSTATE_* of the whole install scenario (e.g. TASKSTATE_EXECUTING / COMPLETED / FAILED), or null.
+        private string GetC2RInstallScenarioState()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(C2RScenarioKey + @"\TasksState"))
+                {
+                    if (k == null) return null;
+                    foreach (string name in k.GetValueNames())
+                    {
+                        if (name.StartsWith("SCENARIO:", StringComparison.OrdinalIgnoreCase))
+                            return k.GetValue(name) as string;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool AnyProcessRunning(params string[] names)
+        {
+            foreach (string n in names)
+            {
+                Process[] ps = Process.GetProcessesByName(n);
+                bool any = ps.Length > 0;
+                foreach (var p in ps) p.Dispose();
+                if (any) return true;
+            }
+            return false;
+        }
+
+        private OfficeWaitResult WaitForOfficeInstall(SoftwareItem item, string scenarioBefore, int maxSeconds)
+        {
+            DateTime start = DateTime.Now;
+            bool sawActivity = false;
+            DateTime? idleWithWordSince = null;
+            string lastState = null;
+
+            while ((DateTime.Now - start).TotalSeconds < maxSeconds)
+            {
+                Thread.Sleep(4000);
+                int mins = (int)(DateTime.Now - start).TotalMinutes;
+
+                string id = GetC2RInstallScenarioId();
+                string state = GetC2RInstallScenarioState();
+                bool newScenario = id != null && !string.Equals(id, scenarioBefore, StringComparison.OrdinalIgnoreCase);
+                bool clientRunning = AnyProcessRunning("OfficeC2RClient", "setup");
+
+                if (newScenario || clientRunning) sawActivity = true;
+
+                if (newScenario && state != null && state != lastState)
+                {
+                    lastState = state;
+                    LogMessage("מצב התקנת Office: " + state);
+                }
+
+                if (newScenario && state != null)
+                {
+                    if (state.IndexOf("COMPLETED", StringComparison.OrdinalIgnoreCase) >= 0 && CheckOfficeInstalled())
+                    {
+                        LogMessage("✅ מנוע ההתקנה של Office דיווח שההתקנה הושלמה.");
+                        return OfficeWaitResult.Completed;
+                    }
+                    if (state.IndexOf("FAILED", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        state.IndexOf("CANCELLED", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return OfficeWaitResult.Failed;
+                    }
+                }
+
+                // Fallback in case the registry looks different on this Windows/Office build:
+                // Word is installed and no Office installer window has been running for 2 minutes.
+                if (!clientRunning && CheckOfficeInstalled())
+                {
+                    if (idleWithWordSince == null) idleWithWordSince = DateTime.Now;
+                    else if ((DateTime.Now - idleWithWordSince.Value).TotalSeconds > 120) return OfficeWaitResult.Completed;
+                }
+                else idleWithWordSince = null;
+
+                // Nothing ever happened: the installer did not start at all
+                if (!sawActivity && (DateTime.Now - start).TotalSeconds > 180) return OfficeWaitResult.NeverStarted;
+
+                StatusWorking(item, string.Format("⚙️ מתקין Office... ({0} דק')", mins));
+            }
+            return OfficeWaitResult.StillRunning;
         }
 
         // ===================== Desktop shortcuts =====================
@@ -2973,7 +3081,7 @@ namespace ShayApp
         }
 
         // ===================== Auto-update from GitHub =====================
-        public const string AppVersion = "2.0.1";
+        public const string AppVersion = "2.0.2";
         private const string UpdateBaseUrl = "https://raw.githubusercontent.com/shaygiv12/shay-app/main/";
         private bool updateChecked;
 
