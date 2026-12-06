@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("SHAY APP")]
 [assembly: AssemblyCompany("Shay Givoni")]
 [assembly: AssemblyCopyright("© Shay Givoni")]
-[assembly: AssemblyVersion("2.0.2.0")]
-[assembly: AssemblyFileVersion("2.0.2.0")]
+[assembly: AssemblyVersion("2.0.3.0")]
+[assembly: AssemblyFileVersion("2.0.3.0")]
 
 namespace ShayApp
 {
@@ -2133,6 +2133,8 @@ namespace ShayApp
                 psi.WindowStyle = ProcessWindowStyle.Normal;
 
                 string scenarioBefore = GetC2RInstallScenarioId();
+                DateTime officeStart = DateTime.Now;
+                LogMessage(string.Format("מצב Office לפני ההתקנה: {0} (מזהה: {1})", GetC2RInstallScenarioState() ?? "(אין)", scenarioBefore ?? "(אין)"));
 
                 using (Process proc = Process.Start(psi))
                 {
@@ -2167,6 +2169,7 @@ namespace ShayApp
                 LogMessage(result == OfficeWaitResult.Failed
                     ? "❌ מנוע ההתקנה של Office דיווח על כישלון. ייתכן שגרסת Office אחרת מותקנת במחשב או שחסר מקום בדיסק."
                     : "❌ ההתקנה של Office לא התחילה (לא זוהתה פעילות של מנוע ההתקנה).");
+                ReportOfficeFailureDetails(officeStart);
                 return false;
             }
             catch (Exception ex)
@@ -2195,12 +2198,15 @@ namespace ShayApp
         private enum OfficeWaitResult { Completed, Failed, NeverStarted, StillRunning }
         private bool keepImageMounted;
         private const string C2RScenarioKey = @"SOFTWARE\Microsoft\Office\ClickToRun\Scenario\INSTALL";
+        // Overridable only so the waiting logic can be tested against a fake registry key
+        private RegistryKey c2rRoot = Registry.LocalMachine;
+        private string c2rScenarioKey = C2RScenarioKey;
 
         private string GetC2RInstallScenarioId()
         {
             try
             {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(C2RScenarioKey))
+                using (RegistryKey k = c2rRoot.OpenSubKey(c2rScenarioKey))
                 {
                     return k == null ? null : k.GetValue("ScenarioInstanceID") as string;
                 }
@@ -2213,7 +2219,7 @@ namespace ShayApp
         {
             try
             {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(C2RScenarioKey + @"\TasksState"))
+                using (RegistryKey k = c2rRoot.OpenSubKey(c2rScenarioKey + @"\TasksState"))
                 {
                     if (k == null) return null;
                     foreach (string name in k.GetValueNames())
@@ -2239,12 +2245,78 @@ namespace ShayApp
             return false;
         }
 
+        private static int CountProcesses(string name)
+        {
+            Process[] ps = Process.GetProcessesByName(name);
+            int n = ps.Length;
+            foreach (var p in ps) p.Dispose();
+            return n;
+        }
+
+        // Copies Office's own error lines (from its Click-to-Run log) into our log, and saves our log
+        // to the Desktop, so a failure on a customer's computer can be diagnosed afterwards.
+        private void ReportOfficeFailureDetails(DateTime since)
+        {
+            try
+            {
+                List<FileInfo> logs = new List<FileInfo>();
+                foreach (string dir in new string[] { Environment.ExpandEnvironmentVariables(@"%SystemRoot%\Temp"), Path.GetTempPath() })
+                {
+                    try
+                    {
+                        foreach (var f in new DirectoryInfo(dir).GetFiles("*-*.log"))
+                            if (f.LastWriteTime >= since.AddMinutes(-2) && Regex.IsMatch(f.Name, @"-\d{8}-\d{4}[a-z]?\.log$", RegexOptions.IgnoreCase))
+                                logs.Add(f);
+                    }
+                    catch { }
+                }
+                logs.Sort((a, b) => b.LastWriteTime.CompareTo(a.LastWriteTime));
+
+                int shown = 0;
+                foreach (var f in logs)
+                {
+                    if (shown >= 15) break;
+                    string text;
+                    byte[] raw = File.ReadAllBytes(f.FullName);
+                    text = (raw.Length > 1 && raw[0] == 0xFF && raw[1] == 0xFE) ? Encoding.Unicode.GetString(raw) : Encoding.UTF8.GetString(raw);
+                    List<string> hits = new List<string>();
+                    foreach (string line in text.Split('\n'))
+                    {
+                        string l = line.Trim();
+                        if (l.Length == 0) continue;
+                        bool bad = Regex.IsMatch(l, @"\t(Unexpected|Error|Critical)\t", RegexOptions.IgnoreCase) ||
+                                   Regex.IsMatch(l, @"(ErrorCode""?:\s*""?[1-9]|HResult""?:\s*""?-|TASKSTATE_FAILED|TASKSTATE_CANCELLED|0x8[0-9A-F]{7}|ErrorMessage""?:\s*""[^""]+"")", RegexOptions.IgnoreCase);
+                        if (bad) hits.Add(l.Length > 300 ? l.Substring(0, 300) : l);
+                    }
+                    if (hits.Count == 0) continue;
+                    LogMessage("--- שגיאות מתוך יומן Office: " + f.FullName);
+                    for (int i = Math.Max(0, hits.Count - (15 - shown)); i < hits.Count; i++) { LogMessage("   " + hits[i].Replace('\t', ' ')); shown++; }
+                }
+                if (shown == 0) LogMessage("לא נמצאו שורות שגיאה ביומני Office (C:\\Windows\\Temp, %TEMP%).");
+
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string outFile = Path.Combine(desktop, "SHAY_APP_log_" + DateTime.Now.ToString("yyyyMMdd_HHmm") + ".txt");
+                string logText = "";
+                this.Invoke(new Action(() => { logText = txtLog.Text; }));
+                File.WriteAllText(outFile, logText, new UTF8Encoding(true));
+                LogMessage("📄 היומן נשמר בשולחן העבודה: " + outFile);
+            }
+            catch (Exception ex)
+            {
+                LogMessage("הערה בשמירת פרטי השגיאה: " + ex.Message);
+            }
+        }
+
         private OfficeWaitResult WaitForOfficeInstall(SoftwareItem item, string scenarioBefore, int maxSeconds)
         {
             DateTime start = DateTime.Now;
             bool sawActivity = false;
+            bool sawExecuting = false;           // this install was seen running in Office's own status
             DateTime? idleWithWordSince = null;
+            DateTime? failedIdleSince = null;
+            DateTime lastDiag = DateTime.MinValue;
             string lastState = null;
+            bool c2rServiceAtStart = AnyProcessRunning("OfficeClickToRun");
 
             while ((DateTime.Now - start).TotalSeconds < maxSeconds)
             {
@@ -2252,43 +2324,61 @@ namespace ShayApp
                 int mins = (int)(DateTime.Now - start).TotalMinutes;
 
                 string id = GetC2RInstallScenarioId();
-                string state = GetC2RInstallScenarioState();
+                string state = GetC2RInstallScenarioState() ?? "";
                 bool newScenario = id != null && !string.Equals(id, scenarioBefore, StringComparison.OrdinalIgnoreCase);
-                bool clientRunning = AnyProcessRunning("OfficeC2RClient", "setup");
+                // An Office installer window/process is still alive -> never unmount, never call it failed
+                bool installerAlive = AnyProcessRunning("OfficeC2RClient", "setup", "integrator") ||
+                                      CountProcesses("OfficeClickToRun") >= 2; // service + install worker
+                bool c2rServiceNew = !c2rServiceAtStart && AnyProcessRunning("OfficeClickToRun");
 
-                if (newScenario || clientRunning) sawActivity = true;
+                bool executing = state.IndexOf("EXECUTING", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool completed = state.IndexOf("COMPLETED", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool failed = state.IndexOf("FAILED", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                              state.IndexOf("CANCELLED", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                if (newScenario && state != null && state != lastState)
+                if (executing) sawExecuting = true;
+                if (newScenario || installerAlive || c2rServiceNew || executing) sawActivity = true;
+
+                if (state != lastState)
                 {
                     lastState = state;
-                    LogMessage("מצב התקנת Office: " + state);
+                    LogMessage(string.Format("מצב התקנת Office: {0}{1}", state == "" ? "(אין)" : state, newScenario ? " [התקנה חדשה]" : ""));
+                }
+                if ((DateTime.Now - lastDiag).TotalSeconds >= 60)
+                {
+                    lastDiag = DateTime.Now;
+                    LogMessage(string.Format("   [{0} דק'] מתקין פעיל: {1} | שירות Office: {2} | Word קיים: {3}",
+                        mins, installerAlive ? "כן" : "לא", AnyProcessRunning("OfficeClickToRun") ? "כן" : "לא", CheckOfficeInstalled() ? "כן" : "לא"));
                 }
 
-                if (newScenario && state != null)
+                // Completed: Office's own status says so for THIS install, and Word is there
+                if (completed && (sawExecuting || newScenario) && CheckOfficeInstalled())
                 {
-                    if (state.IndexOf("COMPLETED", StringComparison.OrdinalIgnoreCase) >= 0 && CheckOfficeInstalled())
-                    {
-                        LogMessage("✅ מנוע ההתקנה של Office דיווח שההתקנה הושלמה.");
-                        return OfficeWaitResult.Completed;
-                    }
-                    if (state.IndexOf("FAILED", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        state.IndexOf("CANCELLED", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return OfficeWaitResult.Failed;
-                    }
+                    LogMessage("✅ מנוע ההתקנה של Office דיווח שההתקנה הושלמה.");
+                    return OfficeWaitResult.Completed;
                 }
+
+                // Failed: only if THIS install was seen running, then failed, and no installer window
+                // has been open for a full minute. (A "failed" left over from an earlier attempt is ignored -
+                // Office writes the new install's ID a moment before it resets the old status.)
+                if (failed && sawExecuting && !installerAlive)
+                {
+                    if (failedIdleSince == null) failedIdleSince = DateTime.Now;
+                    else if ((DateTime.Now - failedIdleSince.Value).TotalSeconds > 60) return OfficeWaitResult.Failed;
+                }
+                else failedIdleSince = null;
 
                 // Fallback in case the registry looks different on this Windows/Office build:
                 // Word is installed and no Office installer window has been running for 2 minutes.
-                if (!clientRunning && CheckOfficeInstalled())
+                if (!installerAlive && CheckOfficeInstalled())
                 {
                     if (idleWithWordSince == null) idleWithWordSince = DateTime.Now;
                     else if ((DateTime.Now - idleWithWordSince.Value).TotalSeconds > 120) return OfficeWaitResult.Completed;
                 }
                 else idleWithWordSince = null;
 
-                // Nothing ever happened: the installer did not start at all
-                if (!sawActivity && (DateTime.Now - start).TotalSeconds > 180) return OfficeWaitResult.NeverStarted;
+                // Nothing at all happened for 10 minutes: the installer never started
+                if (!sawActivity && !installerAlive && (DateTime.Now - start).TotalSeconds > 600) return OfficeWaitResult.NeverStarted;
 
                 StatusWorking(item, string.Format("⚙️ מתקין Office... ({0} דק')", mins));
             }
@@ -3081,7 +3171,7 @@ namespace ShayApp
         }
 
         // ===================== Auto-update from GitHub =====================
-        public const string AppVersion = "2.0.2";
+        public const string AppVersion = "2.0.3";
         private const string UpdateBaseUrl = "https://raw.githubusercontent.com/shaygiv12/shay-app/main/";
         private bool updateChecked;
 
