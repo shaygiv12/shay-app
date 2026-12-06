@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("SHAY APP")]
 [assembly: AssemblyCompany("Shay Givoni")]
 [assembly: AssemblyCopyright("© Shay Givoni")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.0.1.0")]
+[assembly: AssemblyFileVersion("2.0.1.0")]
 
 namespace ShayApp
 {
@@ -2973,7 +2973,7 @@ namespace ShayApp
         }
 
         // ===================== Auto-update from GitHub =====================
-        public const string AppVersion = "2.0.0";
+        public const string AppVersion = "2.0.1";
         private const string UpdateBaseUrl = "https://raw.githubusercontent.com/shaygiv12/shay-app/main/";
         private bool updateChecked;
 
@@ -3030,13 +3030,24 @@ namespace ShayApp
                 }
 
                 LogMessage(string.Format("🔔 נמצאה גרסה חדשה: {0} (מותקן: {1}).", remote, AppVersion));
-                DialogResult ans = DialogResult.Yes;
-                SafeInvoke(new Action(() => {
-                    ans = MessageBox.Show(
+                if (isInstalling)
+                {
+                    LogMessage("העדכון יוצע שוב בפתיחה הבאה (התקנה פועלת כעת).");
+                    return;
+                }
+                // Must wait for the answer: Invoke (synchronous), not BeginInvoke
+                DialogResult ans = DialogResult.No;
+                if (this.IsDisposed) return;
+                this.Invoke(new Action(() => {
+                    ans = MessageBox.Show(this,
                         string.Format("נמצאה גרסה חדשה של SHAY APP!\n\nגרסה חדשה: {0}\nגרסה נוכחית: {1}\n\nלהוריד ולעדכן כעת?", remote, AppVersion),
                         "עדכון זמין", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 }));
-                if (ans != DialogResult.Yes) return;
+                if (ans != DialogResult.Yes)
+                {
+                    LogMessage("העדכון נדחה על ידי המשתמש.");
+                    return;
+                }
 
                 DownloadAndApplyUpdate(remote);
             }
@@ -3096,7 +3107,10 @@ namespace ShayApp
                 "ping 127.0.0.1 -n 2 >nul\r\n" +
                 ":wait\r\n" +
                 "tasklist /fi \"imagename eq " + Path.GetFileName(currentExe) + "\" | find /i \"" + Path.GetFileName(currentExe) + "\" >nul && (ping 127.0.0.1 -n 2 >nul & goto wait)\r\n" +
-                "copy /y \"" + newExe + "\" \"" + currentExe + "\" >nul\r\n" +
+                "set /a tries=0\r\n" +
+                ":copy\r\n" +
+                "copy /y \"" + newExe + "\" \"" + currentExe + "\" >nul 2>&1\r\n" +
+                "if errorlevel 1 (set /a tries+=1 & if %tries% lss 15 (ping 127.0.0.1 -n 2 >nul & goto copy))\r\n" +
                 "start \"\" \"" + currentExe + "\"\r\n" +
                 "del \"" + newExe + "\" >nul 2>&1\r\n" +
                 "del \"%~f0\" >nul 2>&1\r\n";
